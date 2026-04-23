@@ -1,0 +1,206 @@
+import requests
+import pandas as pd
+import numpy as np
+import time
+import json
+import joblib
+import warnings
+from datetime import datetime
+from xgboost import XGBClassifier
+from lightgbm import LGBMClassifier, early_stopping
+from catboost import CatBoostClassifier
+
+warnings.filterwarnings("ignore")
+
+# ========================
+# 1. 联网配置与映射
+# ========================
+HISTORY_API_URL = "https://history.macaumarksix.com/history/macaujc2/y/"
+LATEST_API_URL = "https://macaumarksix.com/api/macaujc2.com"
+
+ZODIAC_MAP = {
+    "马": 1, "蛇": 2, "龙": 3, "兔": 4, "虎": 5, "牛": 6,
+    "鼠": 7, "猪": 8, "狗": 9, "鸡": 10, "猴": 11, "羊": 12,
+    "馬": 1, "蛇": 2, "龍": 3, "兔": 4, "虎": 5, "牛": 6,
+    "鼠": 7, "豬": 8, "狗": 9, "雞": 10, "猴": 11, "羊": 12
+}
+INV_ZODIAC_MAP = {v: k for k, v in ZODIAC_MAP.items()}
+
+# ========================
+# 2. 数据采集模块
+# ========================
+class DataCrawler:
+    @staticmethod
+    def fetch_history(years=[2024, 2025, 2026]):
+        all_data = []
+        print("🌐 正在从接口同步历史数据...")
+        for yr in years:
+            try:
+                url = f"{HISTORY_API_URL}{yr}"
+                resp = requests.get(url, timeout=15)
+                if resp.status_code == 200:
+                    json_data = resp.json()
+                    if json_data.get('result') and 'data' in json_data:
+                        all_data.extend(json_data['data'])
+                        print(f"✅ 已获取 {yr} 年数据，共 {len(json_data['data'])} 条")
+                    else:
+                        print(f"⚠️ {yr} 年接口返回无数据")
+                else:
+                    print(f"❌ {yr} 年接口返回状态码: {resp.status_code}")
+                time.sleep(0.5)
+            except Exception as e:
+                print(f"❌ 获取 {yr} 年数据失败: {e}")
+
+        if not all_data:
+            print("❌ 未获取到任何历史数据")
+            return pd.DataFrame(columns=['period', 'date', 'zodiac'])
+
+        df = pd.DataFrame(all_data)
+        df['period'] = df['expect'].astype(int)
+        df['date'] = pd.to_datetime(df['openTime'])
+        df['zodiac_str'] = df['zodiac'].apply(lambda x: x.split(',')[-1] if isinstance(x, str) else None)
+        df['zodiac'] = df['zodiac_str'].map(ZODIAC_MAP)
+
+        df = df.dropna(subset=['zodiac']).sort_values('period').reset_index(drop=True)
+        df = df.drop_duplicates(subset=['period'], keep='last')
+
+        filtered_df = []
+        for yr in years:
+            yr_str = str(yr)
+            yr_data = df[df['period'].astype(str).str.startswith(yr_str)]
+            if not yr_data.empty:
+                print(f"📊 {yr}年实际有效数据: {len(yr_data)}条")
+                print(f"   期号范围: {yr_data['period'].min()} - {yr_data['period'].max()}")
+            filtered_df.append(yr_data)
+        df = pd.concat(filtered_df).sort_values('period').reset_index(drop=True)
+
+        return df.sort_values('period').reset_index(drop=True)[['period', 'date', 'zodiac']]
+
+    @staticmethod
+    def fetch_latest():
+        print("🌐 正在获取最新一期数据...")
+        try:
+            resp = requests.get(LATEST_API_URL, timeout=10)
+            if resp.status_code == 200:
+                data = resp.json()
+                if isinstance(data, list) and len(data) > 0:
+                    latest_data = data[0]
+                    print(f"✅ 已获取最新一期: {latest_data['expect']}")
+                    return latest_data
+                else:
+                    print("❌ 最新接口返回数据格式错误")
+                    return None
+            else:
+                print(f"❌ 最新接口返回状态码: {resp.status_code}")
+                return None
+        except Exception as e:
+            print(f"❌ 获取最新数据失败: {e}")
+            return None
+
+    @staticmethod
+    def verify_data(history_data, latest_data):
+        if latest_data and not history_data.empty:
+            latest_period = int(latest_data['expect'])
+            latest_in_history = latest_period in history_data['period'].values
+            if latest_in_history:
+                print(f"✅ 验证通过: 最新期号 {latest_period} 存在于历史数据中")
+            else:
+                print(f"⚠️ 验证警告: 最新期号 {latest_period} 不在历史数据中")
+        return True
+
+# ========================
+# 3. 核心算法
+# ========================
+def build_features_vectorized(df):
+    df_feat = df.copy()
+    if 'date' in df_feat.columns:
+        df_feat['dayofweek'] = df_feat['date'].dt.dayofweek
+        df_feat['month'] = df_feat['date'].dt.month
+
+    for i in range(1, 6):
+        df_feat[f'lag_{i}'] = df_feat['zodiac'].shift(i)
+
+    for z in range(1, 13):
+        is_z = (df_feat['zodiac'] == z).astype(int)
+        df_feat[f'z{z}_freq_10'] = is_z.shift(1).rolling(window=10, min_periods=1).sum()
+        df_feat[f'z{z}_freq_50'] = is_z.shift(1).rolling(window=50, min_periods=1).sum()
+        last_seen = pd.Series(np.where(is_z == 1, df_feat.index, np.nan)).ffill().shift(1)
+        df_feat[f'z{z}_missed'] = df_feat.index - last_seen
+        df_feat[f'z{z}_missed'] = df_feat[f'z{z}_missed'].fillna(pd.Series(df_feat.index))
+
+    df_feat = df_feat.dropna().reset_index(drop=True)
+    cat_cols = ['dayofweek', 'month', 'lag_1', 'lag_2', 'lag_3', 'lag_4', 'lag_5']
+    for col in cat_cols: df_feat[col] = df_feat[col].astype(int)
+
+    y = df_feat['zodiac']
+    X = df_feat.drop(columns=['zodiac', 'period', 'date'])
+    return X, y, cat_cols
+
+class ZodiacEnsemble:
+    def __init__(self):
+        self.xgb = XGBClassifier(n_estimators=500, max_depth=5, learning_rate=0.03, early_stopping_rounds=20)
+        self.lgb = LGBMClassifier(n_estimators=500, max_depth=5, learning_rate=0.03)
+        self.cat = CatBoostClassifier(iterations=500, depth=5, learning_rate=0.03, verbose=False, early_stopping_rounds=20)
+
+    def fit(self, X_train, y_train, X_val, y_val, cat_cols):
+        self.xgb.fit(X_train, y_train, eval_set=[(X_val, y_val)], verbose=False)
+        self.lgb.fit(X_train, y_train, eval_set=[(X_val, y_val)], categorical_feature=cat_cols, callbacks=[early_stopping(20)])
+        self.cat.fit(X_train, y_train, eval_set=(X_val, y_val), cat_features=cat_cols)
+
+    def predict_proba(self, X):
+        return (self.xgb.predict_proba(X) + self.lgb.predict_proba(X) + self.cat.predict_proba(X)) / 3.0
+
+# ========================
+# 4. 实时预测执行
+# ========================
+def run_realtime_predict():
+    crawler = DataCrawler()
+    current_year = datetime.now().year
+    df = crawler.fetch_history(years=[current_year-1, current_year])
+
+    if len(df) < 100:
+        print("❌ 历史数据不足，无法建模。")
+        return
+
+    latest_data = crawler.fetch_latest()
+    crawler.verify_data(df, latest_data)
+
+    X, y, cat_cols = build_features_vectorized(df)
+    y = y - 1
+
+    X_train, X_val = X.iloc[:-10], X.iloc[-10:]
+    y_train, y_val = y.iloc[:-10], y.iloc[-10:]
+
+    model = ZodiacEnsemble()
+    model.fit(X_train, y_train, X_val, y_val, cat_cols)
+
+    last_row = df.iloc[-1]
+    next_period = int(last_row['period']) + 1
+
+    dummy_row = pd.DataFrame([{
+        'period': next_period,
+        'date': last_row['date'] + pd.Timedelta(days=1),
+        'zodiac': 1
+    }])
+    df_next = pd.concat([df, dummy_row], ignore_index=True)
+    X_all, _, _ = build_features_vectorized(df_next)
+    X_next = X_all.iloc[-1:]
+
+    proba = model.predict_proba(X_next)[0]
+
+    results = sorted([(INV_ZODIAC_MAP[i+1], float(proba[i])) for i in range(12)], key=lambda x: x[1], reverse=True)
+
+    print("\n" + "="*50)
+    print(f"🔮 澳门JC2 实时预测 - 期号: {next_period}")
+    print(f"📅 数据更新至: {last_row['date']} (第 {last_row['period']} 期)")
+    print("="*50)
+
+    for i, (name, p) in enumerate(results, 1):
+        color = "🔥" if p > 0.12 else "🔹"
+        print(f"  {i}. {name} {color} 预测概率: {p:.2%}")
+
+    print("="*50)
+    print(f"💡 建议操作: {'出手' if results[0][1] > 0.12 else '观望'}")
+
+if __name__ == "__main__":
+    run_realtime_predict()
